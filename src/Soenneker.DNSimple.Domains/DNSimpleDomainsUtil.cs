@@ -1,6 +1,9 @@
 ﻿using Microsoft.Extensions.Configuration;
+using Microsoft.Kiota.Abstractions;
+using System;
 using Soenneker.DNSimple.Domains.Abstract;
 using Soenneker.DNSimple.OpenApiClient;
+using Soenneker.DNSimple.OpenApiClient.Item;
 using Soenneker.DNSimple.OpenApiClient.Item.Domains;
 using Soenneker.DNSimple.OpenApiClient.Item.Domains.Item;
 using Soenneker.DNSimple.OpenApiClient.Models;
@@ -20,11 +23,15 @@ public sealed class DNSimpleDomainsUtil : IDNSimpleDomainsUtil
 {
     private readonly IDNSimpleOpenApiClientUtil _clientUtil;
     private readonly int _accountId;
+    private volatile Tuple<DNSimpleOpenApiClient, WithAccountItemRequestBuilder>? _account;
 
     public DNSimpleDomainsUtil(IDNSimpleOpenApiClientUtil clientUtil, IConfiguration configuration)
     {
         _clientUtil = clientUtil;
-        _accountId = (int)new System.ComponentModel.Int32Converter().ConvertFromInvariantString(configuration.GetStringStrict("DNSimple:AccountId"))!;
+        string accountId = configuration.GetStringStrict("DNSimple:AccountId");
+        _accountId = int.TryParse(accountId, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int id)
+            ? id
+            : (int)new System.ComponentModel.Int32Converter().ConvertFromInvariantString(accountId)!;
     }
 
     public async ValueTask<IEnumerable<Domain>> List(string? nameLike = null, int? registrantId = null, string? sort = null,
@@ -32,8 +39,21 @@ public sealed class DNSimpleDomainsUtil : IDNSimpleDomainsUtil
     {
         DNSimpleOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
 
-        var queryParams = new DomainsRequestBuilder.DomainsRequestBuilderGetQueryParameters();
+        var domains = GetAccount(client).Domains;
+        if (!nameLike.HasContent() && registrantId is null && !sort.HasContent())
+        {
+            var all = await domains.GetAsync(cancellationToken: cancellationToken).NoSync();
+            return all?.Data is { } items ? items : [];
+        }
 
+        ListDomains200Response? response = await domains.GetAsync(Configure(nameLike, registrantId, sort), cancellationToken).NoSync();
+        return response?.Data is { } data ? data : [];
+    }
+
+    private static Action<RequestConfiguration<DomainsRequestBuilder.DomainsRequestBuilderGetQueryParameters>>
+        Configure(string? nameLike, int? registrantId, string? sort) => config =>
+    {
+        var queryParams = config.QueryParameters;
         if (nameLike.HasContent())
             queryParams.NameLike = nameLike;
 
@@ -53,19 +73,14 @@ public sealed class DNSimpleDomainsUtil : IDNSimpleDomainsUtil
                 _ => null
             };
         }
-
-        ListDomains200Response? response = await client[_accountId]
-                                         .Domains.GetAsync(config => config.QueryParameters = queryParams, cancellationToken)
-                                         .NoSync();
-        return response?.Data ?? [];
-    }
+    };
 
     public async ValueTask<Domain?> Get(string domainNameOrId, CancellationToken cancellationToken = default)
     {
         DNSimpleOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
 
         GetDomain200Response? response =
-            await client[_accountId].Domains[domainNameOrId].GetAsync(cancellationToken: cancellationToken).NoSync();
+            await GetAccount(client).Domains[domainNameOrId].GetAsync(cancellationToken: cancellationToken).NoSync();
         return response?.Data;
     }
 
@@ -78,7 +93,7 @@ public sealed class DNSimpleDomainsUtil : IDNSimpleDomainsUtil
             Name = domainName
         };
 
-        CreateDomain201Response? response = await client[_accountId].Domains.PostAsync(body, cancellationToken: cancellationToken).NoSync();
+        CreateDomain201Response? response = await GetAccount(client).Domains.PostAsync(body, cancellationToken: cancellationToken).NoSync();
         return response?.Data;
     }
 
@@ -86,6 +101,18 @@ public sealed class DNSimpleDomainsUtil : IDNSimpleDomainsUtil
     {
         DNSimpleOpenApiClient client = await _clientUtil.Get(cancellationToken).NoSync();
 
-        await client[_accountId].Domains[domainNameOrId].DeleteAsync(cancellationToken: cancellationToken).NoSync();
+        await GetAccount(client).Domains[domainNameOrId].DeleteAsync(cancellationToken: cancellationToken).NoSync();
+    }
+
+    // Cache only the parent. Each request needs its own mutable path parameters.
+    private WithAccountItemRequestBuilder GetAccount(DNSimpleOpenApiClient client)
+    {
+        var cached = _account;
+        if (cached is not null && ReferenceEquals(cached.Item1, client))
+            return cached.Item2;
+
+        var builder = client[_accountId];
+        _account = Tuple.Create(client, builder);
+        return builder;
     }
 }
